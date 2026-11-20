@@ -1,6 +1,6 @@
 .vscode
 .ruff_cache
-
+downloads/*
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -130,3 +130,32 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Local-only experiments, tests and private runtime artifacts
+/tests/*
+!/tests/test_jev_cache.py
+!/tests/test_source_search.py
+/test_*.py
+/test_*/
+/optimize_jev.py
+/evaluate_jev_50.py
+/benchmark_search.py
+/jev_*.json
+/jev_*_results/
+/search_benchmark_results/
+/search_logs/
+/.implementation_evidence/
+/mandown/search_ui.py
+.env.*
+*.pem
+*.key
+/id_rsa*
+/id_ed25519*
+/private/
+/secrets/
+
+# Persistent Jev scores remain local; share explicit JSON seeds instead.
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm

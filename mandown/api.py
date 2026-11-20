@@ -1,16 +1,20 @@
 # pylint: disable=invalid-name
 
 import shutil
+import threading
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import comicon
 
 from . import io, sources
+from .base import Progress
 from .comic import BaseComic
 from .convert_utils import ConvertFormats, convert_one
 from .errors import ChapterImageCountMismatchError, ImageDownloadError
 from .processor import ProcessConfig, ProcessOps, Processor
+from .search import SearchResults
+from .search import search as _deprecated_search
 
 
 def query(url: str) -> BaseComic:
@@ -21,6 +25,15 @@ def query(url: str) -> BaseComic:
     """
     adapter = sources.get_class_for(url)(url)
     return BaseComic(adapter.metadata, adapter.chapters)
+
+
+def search(title: str, source: str | None = None) -> SearchResults:
+    """
+    Deprecated synchronous AniList search preserving the old result mapping.
+
+    New async callers should use :class:`mandown.AniListClient`.
+    """
+    return _deprecated_search(title, source)
 
 
 def load(path: Path | str) -> BaseComic:
@@ -226,6 +239,10 @@ def process(
         pass
 
 
+def _use_chapter_number_range(comic: BaseComic) -> bool:
+    return any(chapter.chapter_number for chapter in comic.chapters)
+
+
 def download_progress(
     comic: BaseComic | str,
     path: Path | str = ".",
@@ -235,31 +252,48 @@ def download_progress(
     threads: int = 4,
     only_download_missing: bool = True,
     raise_on_failed_download: bool = True,
+    panel_size: io.PanelSize | None = None,
+    image_format: str | None = None,
+    main_progress: Progress = None,
+    chapter_progress: Progress = None,
+    progress_callback: Callable[[], None] | None = None
 ) -> Iterator[str]:
     """
     Download comic or comic URL `comic` to `path` using `threads` threads.
 
     :param `comic`: A comic or URL to download
     :param `path`: A folder to download the comic to
-    :param `start`: The first chapter to download (zero-indexed, inclusive)
-    :param `end`: The last chapter to download (zero-indexed, exclusive)
+    :param `start`: The first chapter to download (zero-indexed, inclusive).
+    For MangaDex, this is the real chapter number instead.
+    :param `end`: The last chapter to download (zero-indexed, exclusive).
+    For MangaDex, this is the real chapter number and is inclusive.
     :param `threads`: The number of threads to use
     :param `only_download_missing`: If `True`, do not download
     images already in the destination path
+    :param `panel_size`: If provided as `(height, width)`, split each downloaded
+    image into fixed-size panels after resizing it to the target width
+    :param `image_format`: If provided as `jpg` or `png`, convert downloaded images
+    to that format
 
     :returns An `Iterator` representing a progress bar up to the number of chapters in the comic.
     """
     path = Path(path)
+    image_format = io.normalize_image_format(image_format)
 
     # make var comic a BaseComic
     if isinstance(comic, str):
         comic = query(comic)
 
+    comic.set_chapter_range(
+        start=start,
+        end=end,
+        by_chapter_number=_use_chapter_number_range(comic),
+    )
+
     full_path = path / comic.metadata.title_slug
     full_path.mkdir(exist_ok=True)
 
     # save metadata json
-    comic.set_chapter_range(start=start, end=end)
     io.save_comic(comic, full_path)
 
     # cover
@@ -269,19 +303,31 @@ def download_progress(
             full_path,
             filestems=["cover"],
             headers=comic.source.headers,
+            image_format=image_format,
         ):
             pass
 
     # for each chapter
-    for chap in comic.chapters[start:end]:
+    for i, chap in enumerate(comic.chapters):
         yield chap.title
         image_urls = comic.get_chapter_image_urls(chap)
         chapter_path = full_path / chap.slug
         chapter_path.mkdir(exist_ok=True)
-
+        if main_progress is not None:
+            main_progress.total = len(comic.chapters)
+            main_progress.current = i
+            main_progress.progress = (
+                round((100 / main_progress.total * main_progress.current), 1)
+                if main_progress.total
+                else 0
+            )
+            if progress_callback is not None:
+                progress_callback()
         # expect that they're named by numbers only
         skip_images: set[int] = set()
-        if only_download_missing:
+        if panel_size is not None:
+            io.clear_numbered_images(chapter_path)
+        elif only_download_missing:
             for file in chapter_path.iterdir():
                 if file.stem == file.stem.rjust(io.NUM_LEFT_PAD_DIGITS, "0"):
                     try:
@@ -290,8 +336,11 @@ def download_progress(
                         # expected if not an image file
                         pass
 
-        if not image_urls or len(skip_images) == len(image_urls):
+        if not image_urls:
             # move to next chapter if there's nothing to download for this one
+            continue
+
+        if len(skip_images) == len(image_urls):
             continue
 
         # name them 00001.png, 00002.png, etc
@@ -316,24 +365,56 @@ def download_progress(
             ) from None
 
         chapter_path = full_path / chap.slug
-
-        for _ in io.download_images(
-            processed_image_urls,
-            chapter_path,
-            headers=comic.source.headers,
-            filestems=filestems,
-            threads=threads,
-        ):
-            pass
+        if chapter_progress is not None:
+            chapter_progress.total = len(processed_image_urls)
+        image_downloader = (
+            io.download_images_as_panels(
+                processed_image_urls,
+                chapter_path,
+                headers=comic.source.headers,
+                threads=threads,
+                panel_size=panel_size,
+                image_format=image_format,
+            )
+            if panel_size is not None
+            else io.download_images(
+                processed_image_urls,
+                chapter_path,
+                headers=comic.source.headers,
+                filestems=filestems,
+                threads=threads,
+                panel_size=None,
+                image_format=image_format,
+            )
+        )
+        for _ in image_downloader:
+            if chapter_progress is not None:
+                chapter_progress.current += 1
+                chapter_progress.progress = (
+                    round(((100 / chapter_progress.total) * chapter_progress.current), 1)
+                    if chapter_progress.total
+                    else 0
+                )
+                if progress_callback is not None:
+                    progress_callback()
+        if chapter_progress is not None:
+            chapter_progress.current = 0
+            chapter_progress.progress = 0
+            chapter_progress.total = 0
 
         # check if every image was downloaded
-        if count := len([f for f in chapter_path.iterdir() if f.is_file()]) != len(
-            processed_image_urls
-        ):
+        expected_count = len(processed_image_urls) if panel_size is None else None
+        image_count = len([f for f in chapter_path.iterdir() if f.is_file()])
+        if expected_count is not None and (count := image_count) != expected_count:
             if raise_on_failed_download:
                 raise ImageDownloadError(
                     f"Failed to download {len(processed_image_urls) - count} images"
                 )
+    if main_progress is not None:
+        main_progress.current = main_progress.total
+        main_progress.progress = 100
+        if progress_callback is not None:
+            progress_callback()
 
 
 def download(
@@ -345,7 +426,10 @@ def download(
     threads: int = 4,
     only_download_missing: bool = True,
     raise_on_failed_download: bool = True,
-) -> None:
+    panel_size: io.PanelSize = (1280, 800),
+    image_format: str | None = None,
+    progress_callback: Callable[[Progress, Progress], None] | None = None
+    ):
     """
     Download comic or comic URL `comic` to `path` using `threads` threads.
 
@@ -356,14 +440,54 @@ def download(
     :param `threads`: The number of threads to use
     :param `only_download_missing`: If `True`, do not download images
     already in the destination path
+    :param `panel_size`: If provided as `(height, width)`, split each downloaded
+    image into fixed-size panels after resizing it to the target width
+    :param `image_format`: If provided as `jpg` or `png`, convert downloaded images
+    to that format
+
+    :param `progress_callback`: Optional callback invoked every time `main_progress`
+    or `chapter_progress` changes. It receives no arguments — read the updated
+    state directly from the `main_progress` and `chapter_progress` objects
+    returned by `download()`.
+
+    Main_progress and Chapter_progress are instances of the mandown.base.Progress class.
+    They contain:
+    progress: progress as a percentage
+    total: total number of segments
+    current: the last processed segment
+
+    Example:
+    ```python
+        main_progress, chapter_progress, thread = download(comic, progress_callback=lambda: None)
+
+        def on_progress():
+            print(f"Main Progress : {main_progress.current}/{main_progress.total}, "
+                f"Chapter Progress : {chapter_progress.progess}")
+    ```
     """
-    for _ in download_progress(
-        comic,
-        path,
-        start=start,
-        end=end,
-        threads=threads,
-        only_download_missing=only_download_missing,
-        raise_on_failed_download=raise_on_failed_download,
-    ):
-        pass
+    main_progress = Progress()
+    chapter_progress = Progress()
+
+    def _wrapped_callback():
+        if progress_callback is not None:
+            progress_callback(main_progress, chapter_progress)
+
+
+    def _run():
+        for _ in download_progress(
+            comic, path,
+            start=start, end=end, threads=threads,
+            only_download_missing=only_download_missing,
+            raise_on_failed_download=raise_on_failed_download,
+            panel_size=panel_size,
+            image_format=image_format,
+            main_progress=main_progress,
+            chapter_progress=chapter_progress,
+            progress_callback=_wrapped_callback
+        ):
+            pass
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join()
+    return main_progress, chapter_progress, thread
